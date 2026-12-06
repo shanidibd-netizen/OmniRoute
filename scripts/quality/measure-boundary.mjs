@@ -365,6 +365,10 @@ function compareStrings(a, b) {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
+function compareBoundaryEdges(a, b) {
+  return compareStrings(a.from, b.from) || compareStrings(a.to, b.to);
+}
+
 /**
  * Measure the boundary under `root`. Returns
  * `{ generatedAt, files, edges, openSseToSrcEdges, bySubsystem }`.
@@ -427,7 +431,7 @@ export function measureBoundary({ root, now = new Date() } = {}) {
     }
   }
 
-  openSseToSrcEdges.sort((a, b) => compareStrings(a.from, b.from) || compareStrings(a.to, b.to));
+  openSseToSrcEdges.sort(compareBoundaryEdges);
 
   const weight = (s) => s.importsOpenSse + s.importedByOpenSse + s.importsSrc + s.importedBySrc;
   const bySubsystem = [...subsystems.values()]
@@ -590,6 +594,24 @@ export function evaluateBoundaryRatchetRelative(measured, baseMeasured, ceiling)
 }
 
 /**
+ * Return the sorted set of head edges that are absent from the base.
+ *
+ * @param {Array<{ from: string, to: string }>} headEdges
+ * @param {Array<{ from: string, to: string }>} baseEdges
+ */
+export function newBoundaryEdges(headEdges, baseEdges) {
+  const seen = new Set(baseEdges.map(({ from, to }) => JSON.stringify([from, to])));
+  return headEdges
+    .filter(({ from, to }) => {
+      const pair = JSON.stringify([from, to]);
+      if (seen.has(pair)) return false;
+      seen.add(pair);
+      return true;
+    })
+    .sort(compareBoundaryEdges);
+}
+
+/**
  * Measure `openSseToSrc` at git ref `ref` of the repository at `root`, without touching its
  * working tree or index: `git archive` exports src/ + open-sse/ of that commit into a
  * temporary directory, which is measured with `measureBoundary` and removed afterwards.
@@ -597,7 +619,7 @@ export function evaluateBoundaryRatchetRelative(measured, baseMeasured, ceiling)
  *
  * @param {string} root repository root (the measured tree)
  * @param {string} ref commit-ish of the PR base
- * @returns {{ sha: string, edges: number }}
+ * @returns {{ sha: string, edges: number, openSseToSrcEdges: Array<{ from: string, to: string }> }}
  */
 export function measureBoundaryAtRef(root, ref) {
   if (typeof ref !== "string" || !/^[\w./^~@{}-]+$/.test(ref) || ref.startsWith("-")) {
@@ -623,9 +645,10 @@ export function measureBoundaryAtRef(root, ref) {
       fs.mkdirSync(tree);
       git(["archive", "--format=tar", `--output=${tarPath}`, sha, "--", ...present]);
       execFileSync("tar", ["-xf", tarPath, "-C", tree], { stdio: ["ignore", "pipe", "pipe"] });
-      return { sha, edges: measureBoundary({ root: tree }).edges.openSseToSrc };
+      const { edges, openSseToSrcEdges } = measureBoundary({ root: tree });
+      return { sha, edges: edges.openSseToSrc, openSseToSrcEdges };
     }
-    return { sha, edges: 0 };
+    return { sha, edges: 0, openSseToSrcEdges: [] };
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
