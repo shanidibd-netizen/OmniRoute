@@ -755,6 +755,7 @@ function main() {
   if (args.ratchet) {
     const ceiling = readBaselineBoundaryValue(baselinePath);
     let verdict = null;
+    let baseEdges;
     if (args.baseRef !== null) {
       try {
         const base = measureBoundaryAtRef(path.resolve(args.root), args.baseRef);
@@ -762,6 +763,7 @@ function main() {
           `[boundary] PR mode (--base-ref ${base.sha.slice(0, 12)}): ${base.edges} open-sse → src edges on the base.`
         );
         verdict = evaluateBoundaryRatchetRelative(result.edges.openSseToSrc, base.edges, ceiling);
+        baseEdges = base.openSseToSrcEdges;
       } catch (error) {
         const reason = String(error?.stderr || error?.message || error)
           .trim()
@@ -773,6 +775,9 @@ function main() {
     }
     verdict ??= evaluateBoundaryRatchet(result.edges.openSseToSrc, ceiling);
     if (verdict.warning) console.error(verdict.warning);
+    if (baseEdges && verdict.status === "fail") {
+      printNewBoundaryEdges(newBoundaryEdges(result.openSseToSrcEdges, baseEdges));
+    }
     (verdict.status === "ok" ? console.log : console.error)(verdict.message);
     process.exit(verdict.exitCode);
   }

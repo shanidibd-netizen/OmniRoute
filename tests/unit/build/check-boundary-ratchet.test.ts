@@ -28,6 +28,7 @@ import {
   BOUNDARY_METRIC_KEY,
   evaluateBoundaryRatchet,
   evaluateBoundaryRatchetRelative,
+  measureBoundaryAtRef,
   readBaselineBoundaryValue,
 } from "../../../scripts/quality/measure-boundary.mjs";
 
@@ -82,8 +83,8 @@ function withWorkspace(
   }
 }
 
-function run(args: string[]) {
-  return spawnSync(process.execPath, [SCRIPT, ...args], { encoding: "utf8" });
+function run(args: string[], env = process.env) {
+  return spawnSync(process.execPath, [SCRIPT, ...args], { encoding: "utf8", env });
 }
 
 function readJson(p: string) {
@@ -346,7 +347,8 @@ test("evaluateBoundaryRatchetRelative: ceiling is max(baseline, base); inherited
 });
 
 const GIT_ENV = {
-  ...process.env,
+  // Git also accepts repository, template and config overrides from the environment.
+  ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key))),
   GIT_CONFIG_NOSYSTEM: "1",
   GIT_CONFIG_GLOBAL: os.devNull,
   GIT_AUTHOR_NAME: "fixture",
@@ -363,48 +365,67 @@ function git(cwd: string, args: string[]) {
 
 const EXTRA_EDGE_FILE = "open-sse/services/extra.ts";
 const EXTRA_EDGE = 'import { db } from "@/lib/db/core";\nexport const z = db;\n';
+const LOCAL_ENV: NodeJS.ProcessEnv = { ...GIT_ENV };
+delete LOCAL_ENV.GITHUB_ACTIONS;
+const ACTIONS_ENV = { ...LOCAL_ENV, GITHUB_ACTIONS: "true" };
 
 /**
  * Throwaway repo: commit `base` = TREE (+ the extra edge when `baseEdges` is 3), then
- * commit `head` with `headEdges` edges. Returns the base SHA.
+ * commit `head` with `headEdges` edges and any additional fixture changes. Returns the base SHA.
  */
 function withGitWorkspace(
-  { baseEdges, headEdges, ceiling }: { baseEdges: 2 | 3; headEdges: 2 | 3; ceiling: number },
+  {
+    baseEdges,
+    headEdges,
+    ceiling,
+    updateHead,
+  }: { baseEdges: 2 | 3; headEdges: 2 | 3; ceiling: number; updateHead?: (root: string) => void },
   fn: (ctx: { root: string; baselinePath: string; baseSha: string }) => void
 ) {
   withWorkspace(baselineWith(ceiling), ({ root, baselinePath }) => {
     const extra = path.join(root, EXTRA_EDGE_FILE);
-    git(root, ["init", "-q"]);
+    git(root, ["init", "-q", "--template="]);
     if (baseEdges === 3) fs.writeFileSync(extra, EXTRA_EDGE);
     git(root, ["add", "-A"]);
-    git(root, ["commit", "-q", "--no-gpg-sign", "-m", "base"]);
+    git(root, ["commit", "-q", "-m", "base"]);
     const baseSha = git(root, ["rev-parse", "HEAD"]);
     if (headEdges === 3) fs.writeFileSync(extra, EXTRA_EDGE);
     else fs.rmSync(extra, { force: true });
     // An unrelated head-only file proves the base is measured from git, not the worktree.
     fs.writeFileSync(path.join(root, "src/lib/db/head-only.ts"), "export const h = 1;\n");
+    updateHead?.(root);
     git(root, ["add", "-A"]);
-    git(root, ["commit", "-q", "--no-gpg-sign", "--allow-empty", "-m", "head"]);
+    git(root, ["commit", "-q", "--allow-empty", "-m", "head"]);
     fn({ root, baselinePath, baseSha });
     // Measuring the base must not have touched the working tree or the index.
     assert.equal(git(root, ["status", "--porcelain"]), "");
   });
 }
 
-function runRelative(root: string, baselinePath: string, baseRef: string) {
-  return run(["--ratchet", "--root", root, "--baseline", baselinePath, "--base-ref", baseRef]);
+function runRelative(root: string, baselinePath: string, baseRef: string, env = LOCAL_ENV) {
+  return run(["--ratchet", "--root", root, "--baseline", baselinePath, "--base-ref", baseRef], env);
+}
+
+function newEdgeLines(output: string) {
+  return output.split("\n").filter((line) => line.startsWith("[boundary] new edge: "));
+}
+
+function annotations(output: string) {
+  return output.split("\n").filter((line) => line.startsWith("::error "));
 }
 
 test("--base-ref: head == base above the ceiling passes with the inherited-drift warning", () => {
   withGitWorkspace(
     { baseEdges: 2, headEdges: 2, ceiling: 1 },
     ({ root, baselinePath, baseSha }) => {
-      const res = runRelative(root, baselinePath, baseSha);
+      const res = runRelative(root, baselinePath, baseSha, ACTIONS_ENV);
       assert.equal(res.status, 0, res.stdout + res.stderr);
       const out = res.stdout + res.stderr;
       assert.match(out, /\[boundary\] RATCHET OK/);
       assert.match(out, /head 2, base 2, baseline ceiling 1/);
       assert.match(out, /base drift herdado: 1 acima do teto — não é desta PR/);
+      assert.deepEqual(newEdgeLines(out), []);
+      assert.deepEqual(annotations(out), []);
     }
   );
 });
